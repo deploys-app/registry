@@ -1,0 +1,25 @@
+name: Test
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+# Branch commits are tested by pull_request. Limiting push to main avoids a
+# second run of the same commit, and a newer run cancels the one it replaces.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    name: Test
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      # Unit tests only (httptest and in-memory fakes). -race covers the
+      # singleflight and cache tests. No database or bucket is required.
+      - run: go test ./... -race -timeout 180s
