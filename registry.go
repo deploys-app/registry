@@ -310,11 +310,14 @@ func (a *App) startUpload(w http.ResponseWriter, r *http.Request, name string) {
 	mount := q.Get("mount")
 	from := q.Get("from")
 	digest := q.Get("digest")
-	origin := q.Get("origin")
 
 	projectID := projectIDFromContext(ctx)
 
-	// end-11: cross-repo mount
+	// end-11: cross-repo mount. Copy only within this registry. The non-standard
+	// origin query is ignored: fetching a caller-supplied host is SSRF (the
+	// value is concatenated into the URL, and the default client follows
+	// redirects). A mount that is not already stored here falls through to a
+	// normal upload, which is what OCI clients do when a mount is unavailable.
 	if mount != "" && from != "" {
 		if _, err := a.Bucket.Object(fmt.Sprintf("%s/blobs/%s", name, mount)).Attrs(ctx); err == nil {
 			w.Header().Set("Location", "/v2/"+name+"/blobs/"+mount)
@@ -323,46 +326,22 @@ func (a *App) startUpload(w http.ResponseWriter, r *http.Request, name string) {
 			return
 		}
 
-		if origin != "" {
-			resp, err := http.Get("https://" + origin + "/v2/" + from + "/blobs/" + mount)
-			if err == nil {
-				defer resp.Body.Close()
-			}
-			if err == nil && resp.StatusCode == http.StatusOK {
-				size, _ := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
-				if err := a.writeBlob(ctx, name, mount, resp.Body); err == nil {
-					if err := a.insertBlob(ctx, name, mount, size); err != nil {
-						registryError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
-						return
-					}
-					if projectID != "" {
-						uploadCount.WithLabelValues(projectID).Inc()
-						uploadBytes.WithLabelValues(projectID).Add(float64(size))
-					}
-					w.Header().Set("Location", "/v2/"+name+"/blobs/"+mount)
-					w.Header().Set("Docker-Content-Digest", mount)
-					w.WriteHeader(http.StatusCreated)
+		src := a.Bucket.Object(fmt.Sprintf("%s/blobs/%s", from, mount))
+		if srcAttrs, err := src.Attrs(ctx); err == nil {
+			dst := a.Bucket.Object(fmt.Sprintf("%s/blobs/%s", name, mount))
+			if _, err := dst.CopierFrom(src).Run(ctx); err == nil {
+				if err := a.insertBlob(ctx, name, mount, srcAttrs.Size); err != nil {
+					registryError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 					return
 				}
-			}
-		} else {
-			src := a.Bucket.Object(fmt.Sprintf("%s/blobs/%s", from, mount))
-			if srcAttrs, err := src.Attrs(ctx); err == nil {
-				dst := a.Bucket.Object(fmt.Sprintf("%s/blobs/%s", name, mount))
-				if _, err := dst.CopierFrom(src).Run(ctx); err == nil {
-					if err := a.insertBlob(ctx, name, mount, srcAttrs.Size); err != nil {
-						registryError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
-						return
-					}
-					if projectID != "" {
-						uploadCount.WithLabelValues(projectID).Inc()
-						uploadBytes.WithLabelValues(projectID).Add(float64(srcAttrs.Size))
-					}
-					w.Header().Set("Location", "/v2/"+name+"/blobs/"+mount)
-					w.Header().Set("Docker-Content-Digest", mount)
-					w.WriteHeader(http.StatusCreated)
-					return
+				if projectID != "" {
+					uploadCount.WithLabelValues(projectID).Inc()
+					uploadBytes.WithLabelValues(projectID).Add(float64(srcAttrs.Size))
 				}
+				w.Header().Set("Location", "/v2/"+name+"/blobs/"+mount)
+				w.Header().Set("Docker-Content-Digest", mount)
+				w.WriteHeader(http.StatusCreated)
+				return
 			}
 		}
 		// fallthrough to end-4a
