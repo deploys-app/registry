@@ -20,7 +20,7 @@ DB_URL=postgres://user:pass@host/db BUCKET_NAME=my-bucket go run .
 psql $DB_URL -f schema.sql
 ```
 
-CI builds and pushes a Docker image on push to `main`; it does not run the tests.
+CI runs `go test ./... -race` on pull requests and on push to `main` (`.github/workflows/test.yaml`). A push to `main` also builds and pushes a Docker image.
 
 ## Architecture
 
