@@ -70,71 +70,7 @@ func main() {
 	})
 	mux.Handle("/v2/", authMiddleware(http.HandlerFunc(app.registryHandler)))
 	mux.HandleFunc("/_cdn/", app.cdnHandler)
-	internalAuth := func(w http.ResponseWriter, r *http.Request) bool {
-		if internalSecret != "" && subtle.ConstantTimeCompare(
-			[]byte(r.Header.Get("Authorization")),
-			[]byte("Bearer "+internalSecret),
-		) != 1 {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return false
-		}
-		return true
-	}
-	mux.HandleFunc("POST /internal/indexManifests", func(w http.ResponseWriter, r *http.Request) {
-		if !internalAuth(w, r) {
-			return
-		}
-		if err := app.rebuildManifestBlobsIndex(r.Context()); err != nil {
-			slog.Error("rebuildManifestBlobsIndex", "error", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
-	mux.HandleFunc("POST /internal/runBlobGC", func(w http.ResponseWriter, r *http.Request) {
-		if !internalAuth(w, r) {
-			return
-		}
-		if err := app.runBlobGC(r.Context()); err != nil {
-			slog.Error("runBlobGC", "error", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
-	mux.HandleFunc("POST /internal/calculateProjectStorage", func(w http.ResponseWriter, r *http.Request) {
-		if !internalAuth(w, r) {
-			return
-		}
-		if err := app.calculateProjectStorage(r.Context()); err != nil {
-			slog.Error("calculateProjectStorage", "error", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
-	mux.HandleFunc("POST /internal/runAll", func(w http.ResponseWriter, r *http.Request) {
-		if !internalAuth(w, r) {
-			return
-		}
-		ctx := r.Context()
-		for _, job := range []struct {
-			name string
-			fn   func(context.Context) error
-		}{
-			{"indexManifests", app.rebuildManifestBlobsIndex},
-			{"runBlobGC", app.runBlobGC},
-			{"calculateProjectStorage", app.calculateProjectStorage},
-		} {
-			if err := job.fn(ctx); err != nil {
-				slog.Error(job.name, "error", err)
-				http.Error(w, job.name+": "+err.Error(), http.StatusInternalServerError)
-				return
-			}
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
-	app.mountInternalGCS(mux, internalAuth)
+	mountInternalAPI(mux, app, internalSecret)
 
 	promAddr := config.StringDefault("prom_addr", ":9187")
 	go func() {
@@ -158,4 +94,79 @@ func main() {
 		slog.Error("listen and serve", "error", err)
 		os.Exit(1)
 	}
+}
+
+// mountInternalAPI registers /internal/* maintenance routes. An empty secret
+// leaves them unregistered so a missing INTERNAL_SECRET cannot expose GC or
+// GCS deletes.
+func mountInternalAPI(mux *http.ServeMux, app *App, secret string) {
+	if secret == "" {
+		slog.Warn("internal API disabled", "reason", "empty INTERNAL_SECRET")
+		return
+	}
+	auth := func(w http.ResponseWriter, r *http.Request) bool {
+		if subtle.ConstantTimeCompare(
+			[]byte(r.Header.Get("Authorization")),
+			[]byte("Bearer "+secret),
+		) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return false
+		}
+		return true
+	}
+	mux.HandleFunc("POST /internal/indexManifests", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(w, r) {
+			return
+		}
+		if err := app.rebuildManifestBlobsIndex(r.Context()); err != nil {
+			slog.Error("rebuildManifestBlobsIndex", "error", err)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /internal/runBlobGC", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(w, r) {
+			return
+		}
+		if err := app.runBlobGC(r.Context()); err != nil {
+			slog.Error("runBlobGC", "error", err)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /internal/calculateProjectStorage", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(w, r) {
+			return
+		}
+		if err := app.calculateProjectStorage(r.Context()); err != nil {
+			slog.Error("calculateProjectStorage", "error", err)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /internal/runAll", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(w, r) {
+			return
+		}
+		ctx := r.Context()
+		for _, job := range []struct {
+			name string
+			fn   func(context.Context) error
+		}{
+			{"indexManifests", app.rebuildManifestBlobsIndex},
+			{"runBlobGC", app.runBlobGC},
+			{"calculateProjectStorage", app.calculateProjectStorage},
+		} {
+			if err := job.fn(ctx); err != nil {
+				slog.Error(job.name, "error", err)
+				http.Error(w, job.name+": "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	app.mountInternalGCS(mux, auth)
 }

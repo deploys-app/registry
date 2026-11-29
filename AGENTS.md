@@ -46,7 +46,7 @@ HTTP → parapet (healthz, logger) → pgctx middleware (injects *sql.DB into ct
          ├── /v2/   → authMiddleware → registryHandler (OCI spec)
          ├── /api/  → apiAuthMiddleware → arpc router (management API)
          ├── /_cdn/ → cdnHandler (unauthenticated blob origin for the CDN)
-         └── /internal/  → internalAuth (Bearer token) → job handlers
+         └── /internal/  → registered only when INTERNAL_SECRET is set; Bearer token → job handlers
 ```
 
 ### Key design decisions
@@ -57,7 +57,7 @@ HTTP → parapet (healthz, logger) → pgctx middleware (injects *sql.DB into ct
 
 **Blob upload** — OCI chunked uploads land as numbered GCS objects (`_uploads/{uuid}/{n}`) then are composed into the final blob path. GCS limits compose to 32 sources, so the code stages multiple compose passes for large uploads.
 
-**Scheduled jobs** — three jobs exist: `indexManifests`, `runBlobGC`, `calculateProjectStorage`. They are triggered via `POST /internal/runAll` (single Cloud Scheduler target) or individually via their own `/internal/*` endpoints. All internal endpoints are protected by `INTERNAL_SECRET` bearer token (skipped if unset — local dev only).
+**Scheduled jobs** — three jobs exist: `indexManifests`, `runBlobGC`, `calculateProjectStorage`. They are triggered via `POST /internal/runAll` (single Cloud Scheduler target) or individually via their own `/internal/*` endpoints. Those routes are registered only when `INTERNAL_SECRET` is set, and then require that value as a bearer token. An empty secret leaves them unregistered.
 
 **Auth caching** — `checkPermission` and `getEmail` cache results in `cachestore` (in-process, 30 s TTL) to avoid hammering `api.deploys.app` on every request.
 

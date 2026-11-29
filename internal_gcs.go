@@ -117,7 +117,8 @@ func (a *App) deleteTagObject(ctx context.Context, fullName, tag string) error {
 }
 
 // mountInternalGCS registers the internal GCS-cleanup endpoints the apiserver
-// calls after it has deleted the registry rows. Protected by internalAuth.
+// calls after it has deleted the registry rows. Caller must pass an auth check;
+// mountInternalAPI skips this entirely when INTERNAL_SECRET is empty.
 func (a *App) mountInternalGCS(mux *http.ServeMux, internalAuth func(http.ResponseWriter, *http.Request) bool) {
 	mux.HandleFunc("POST /internal/registry/deleteRepository", func(w http.ResponseWriter, r *http.Request) {
 		if !internalAuth(w, r) {
