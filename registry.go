@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -347,18 +348,38 @@ func (a *App) startUpload(w http.ResponseWriter, r *http.Request, name string) {
 		// fallthrough to end-4a
 	}
 
-	// end-4b: monolithic upload with digest
+	// end-4b: monolithic upload with digest. The body is hashed while it is
+	// written; a mismatch is rejected and nothing is published under that digest.
 	if digest != "" {
-		if _, err := a.Bucket.Object(fmt.Sprintf("%s/blobs/%s", name, digest)).Attrs(ctx); err != nil {
-			if err := a.writeBlob(ctx, name, digest, r.Body); err != nil {
-				registryError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
-				return
-			}
-			if projectID != "" {
-				size := max(r.ContentLength, 0)
-				uploadCount.WithLabelValues(projectID).Inc()
-				uploadBytes.WithLabelValues(projectID).Add(float64(size))
-			}
+		digest, err := parseSHA256Digest(digest)
+		if err != nil {
+			registryUploadError(w, err)
+			return
+		}
+		existed := false
+		if _, err := a.Bucket.Object(fmt.Sprintf("%s/blobs/%s", name, digest)).Attrs(ctx); err == nil {
+			existed = true
+		} else if !isNotFound(err) {
+			registryUploadError(w, err)
+			return
+		}
+		// No body and the blob is already stored: nothing new to hash. A body,
+		// including one that claims to replace the blob, is hashed and published
+		// only when it matches.
+		if existed && r.ContentLength == 0 {
+			w.Header().Set("Location", "/v2/"+name+"/blobs/"+digest)
+			w.Header().Set("Docker-Content-Digest", digest)
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		n, err := a.writeBlob(ctx, name, digest, r.Body)
+		if err != nil {
+			registryUploadError(w, err)
+			return
+		}
+		if !existed && projectID != "" {
+			uploadCount.WithLabelValues(projectID).Inc()
+			uploadBytes.WithLabelValues(projectID).Add(float64(n))
 		}
 		w.Header().Set("Location", "/v2/"+name+"/blobs/"+digest)
 		w.Header().Set("Docker-Content-Digest", digest)
@@ -445,6 +466,11 @@ func (a *App) putUpload(w http.ResponseWriter, r *http.Request, name, reference 
 		registryError(w, http.StatusBadRequest, "UNSUPPORTED", "the operation is unsupported")
 		return
 	}
+	digest, err := parseSHA256Digest(digest)
+	if err != nil {
+		registryUploadError(w, err)
+		return
+	}
 
 	var state uploadState
 	if err := json.Unmarshal([]byte(stateStr), &state); err != nil {
@@ -472,19 +498,20 @@ func (a *App) putUpload(w http.ResponseWriter, r *http.Request, name, reference 
 		state.Parts = partNum
 	}
 
-	if err := a.composeParts(ctx, reference, state.Parts, name, digest); err != nil {
-		registryError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
+	n, err := a.composeParts(ctx, reference, state.Parts, name, digest)
+	if err != nil {
+		registryUploadError(w, err)
 		return
 	}
 
-	if err := a.insertBlob(ctx, name, digest, state.Size); err != nil {
+	if err := a.insertBlob(ctx, name, digest, n); err != nil {
 		registryError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 		return
 	}
 
 	if projectID := projectIDFromContext(ctx); projectID != "" {
 		uploadCount.WithLabelValues(projectID).Inc()
-		uploadBytes.WithLabelValues(projectID).Add(float64(state.Size))
+		uploadBytes.WithLabelValues(projectID).Add(float64(n))
 	}
 
 	w.Header().Set("Location", "/v2/"+name+"/blobs/"+digest)
@@ -531,7 +558,15 @@ func (a *App) putManifest(w http.ResponseWriter, r *http.Request, name, referenc
 		registryError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 		return
 	}
-	digest := fmt.Sprintf("sha256:%x", h.Sum(nil))
+	digest := sha256Hex(h.Sum(nil))
+	// A digest in the URL must be the hash of this body. Otherwise the manifest
+	// would be stored under a key that is not its content address (and, when the
+	// strings differ, also inserted as a tag of that name).
+	tag, err := manifestTag(reference, digest)
+	if err != nil {
+		registryUploadError(w, err)
+		return
+	}
 	slog.Debug("manifest digest computed", "name", name, "reference", reference, "digest", digest)
 
 	writeManifestObj := func(objPath string) error {
@@ -547,8 +582,8 @@ func (a *App) putManifest(w http.ResponseWriter, r *http.Request, name, referenc
 
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return writeManifestObj(fmt.Sprintf("%s/manifests/%s", name, digest)) })
-	if digest != reference {
-		g.Go(func() error { return writeManifestObj(fmt.Sprintf("%s/manifests/%s", name, reference)) })
+	if tag != "" {
+		g.Go(func() error { return writeManifestObj(fmt.Sprintf("%s/manifests/%s", name, tag)) })
 	}
 	_ = gctx
 	if err := g.Wait(); err != nil {
@@ -572,7 +607,7 @@ func (a *App) putManifest(w http.ResponseWriter, r *http.Request, name, referenc
 		registryError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 		return
 	}
-	if digest != reference {
+	if tag != "" {
 		if _, err := pgctx.Exec(ctx, `
 			insert into tags (repository, tag, digest)
 			values ($1, $2, $3)
@@ -580,7 +615,7 @@ func (a *App) putManifest(w http.ResponseWriter, r *http.Request, name, referenc
 			do update set
 				digest = excluded.digest,
 				created_at = now()
-		`, name, reference, digest); err != nil {
+		`, name, tag, digest); err != nil {
 			registryError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 			return
 		}
@@ -591,7 +626,11 @@ func (a *App) putManifest(w http.ResponseWriter, r *http.Request, name, referenc
 		// non-fatal: index can be rebuilt later
 	}
 
-	w.Header().Set("Location", "/v2/"+name+"/manifests/"+reference)
+	loc := digest
+	if tag != "" {
+		loc = tag
+	}
+	w.Header().Set("Location", "/v2/"+name+"/manifests/"+loc)
 	w.Header().Set("Docker-Content-Digest", digest)
 	w.WriteHeader(http.StatusCreated)
 }
@@ -714,33 +753,173 @@ func (a *App) deleteBlob(w http.ResponseWriter, r *http.Request, name, digest st
 
 // storage helpers
 
-func (a *App) writeBlob(ctx context.Context, name, digest string, body io.Reader) error {
-	wc := a.Bucket.Object(fmt.Sprintf("%s/blobs/%s", name, digest)).NewWriter(ctx)
-	wc.ObjectAttrs.Metadata = map[string]string{"docker-content-digest": digest}
-	if _, err := io.Copy(wc, body); err != nil {
-		wc.Close()
+// sha256 of zero bytes. An empty blob upload must use this digest.
+const emptyBlobDigest = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+var errDigestMismatch = errors.New("digest mismatch")
+
+func sha256Hex(sum []byte) string {
+	return fmt.Sprintf("sha256:%x", sum)
+}
+
+// parseSHA256Digest canonicalizes a sha256 OCI digest (algorithm case and hex
+// case are ignored). Anything else, including a truncated hex string, is a
+// mismatch: it cannot be the hash of an uploaded body.
+func parseSHA256Digest(digest string) (string, error) {
+	algo, enc, ok := strings.Cut(digest, ":")
+	if !ok || !strings.EqualFold(algo, "sha256") || len(enc) != sha256.Size*2 {
+		return "", errDigestMismatch
+	}
+	if _, err := hex.DecodeString(enc); err != nil {
+		return "", errDigestMismatch
+	}
+	return "sha256:" + strings.ToLower(enc), nil
+}
+
+func sha256Digest(r io.Reader) (string, int64, error) {
+	h := sha256.New()
+	n, err := io.Copy(h, r)
+	if err != nil {
+		return "", n, err
+	}
+	return sha256Hex(h.Sum(nil)), n, nil
+}
+
+// manifestTag is the tag to store next to a manifest, or empty when reference
+// is already the content digest. A reference that contains ":" is a digest
+// (OCI tags cannot) and must equal computed.
+func manifestTag(reference, computed string) (string, error) {
+	if !strings.Contains(reference, ":") {
+		return reference, nil
+	}
+	got, err := parseSHA256Digest(reference)
+	if err != nil || got != computed {
+		return "", errDigestMismatch
+	}
+	return "", nil
+}
+
+func hashObject(ctx context.Context, obj *storage.ObjectHandle) (string, int64, error) {
+	rc, err := obj.NewReader(ctx)
+	if err != nil {
+		return "", 0, err
+	}
+	defer rc.Close()
+	return sha256Digest(rc)
+}
+
+func copyCompose(ctx context.Context, dst *storage.ObjectHandle, srcs []*storage.ObjectHandle) error {
+	if len(srcs) == 1 {
+		_, err := dst.CopierFrom(srcs[0]).Run(ctx)
 		return err
 	}
-	return wc.Close()
+	_, err := dst.ComposerFrom(srcs...).Run(ctx)
+	return err
+}
+
+// writeBlob stores body at {name}/blobs/{digest} only when the bytes hash to
+// digest. The upload is written to a temporary object and that object is
+// deleted unless the hash matches, so a rejected upload does not publish a
+// blob whose name disagrees with its contents.
+func (a *App) writeBlob(ctx context.Context, name, digest string, body io.Reader) (int64, error) {
+	digest, err := parseSHA256Digest(digest)
+	if err != nil {
+		return 0, err
+	}
+
+	tmpName := "_uploads/blob-" + newUUID()
+	tmp := a.Bucket.Object(tmpName)
+	defer func() {
+		if delErr := tmp.Delete(context.WithoutCancel(ctx)); delErr != nil && !isNotFound(delErr) {
+			slog.Warn("delete temporary blob", "object", tmpName, "error", delErr)
+		}
+	}()
+
+	h := sha256.New()
+	wc := tmp.NewWriter(ctx)
+	n, copyErr := io.Copy(io.MultiWriter(wc, h), body)
+	closeErr := wc.Close()
+	if copyErr != nil {
+		return n, copyErr
+	}
+	if closeErr != nil {
+		return n, closeErr
+	}
+	sum := sha256Hex(h.Sum(nil))
+	if sum != digest {
+		return n, errDigestMismatch
+	}
+
+	final := a.Bucket.Object(fmt.Sprintf("%s/blobs/%s", name, digest))
+	copier := final.CopierFrom(tmp)
+	copier.Metadata = map[string]string{"docker-content-digest": digest}
+	if _, err := copier.Run(ctx); err != nil {
+		return n, err
+	}
+	return n, nil
 }
 
 // composeParts merges partCount chunk objects (_uploads/{reference}/1..N) into the final blob.
 // Uses staged composition to handle >32 parts (GCS limit per compose call).
-func (a *App) composeParts(ctx context.Context, reference string, partCount int, name, digest string) error {
-	finalDst := a.Bucket.Object(fmt.Sprintf("%s/blobs/%s", name, digest))
-
-	if partCount == 0 {
-		wc := finalDst.NewWriter(ctx)
-		return wc.Close()
+// The composed bytes are hashed before they are published. A mismatch deletes
+// the temporary object and returns errDigestMismatch without writing the digest key.
+// The returned length is the number of bytes hashed, which is the object size.
+func (a *App) composeParts(ctx context.Context, reference string, partCount int, name, digest string) (int64, error) {
+	digest, err := parseSHA256Digest(digest)
+	if err != nil {
+		return 0, err
+	}
+	if partCount < 0 {
+		return 0, fmt.Errorf("invalid part count %d", partCount)
 	}
 
+	meta := map[string]string{"docker-content-digest": digest}
+	if partCount == 0 {
+		if digest != emptyBlobDigest {
+			return 0, errDigestMismatch
+		}
+		wc := a.Bucket.Object(fmt.Sprintf("%s/blobs/%s", name, digest)).NewWriter(ctx)
+		wc.ObjectAttrs.Metadata = meta
+		if err := wc.Close(); err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+
+	final := a.Bucket.Object(fmt.Sprintf("%s/blobs/%s", name, digest))
+
+	tmp := a.Bucket.Object(fmt.Sprintf("_uploads/%s/verified", reference))
+	var stageTempObjects []*storage.ObjectHandle
+	published := false
+	defer func() {
+		bg := context.WithoutCancel(ctx)
+		if delErr := tmp.Delete(bg); delErr != nil && !isNotFound(delErr) {
+			slog.Warn("delete verified upload", "reference", reference, "error", delErr)
+		}
+		if !published {
+			// Intermediate objects only. Numbered parts stay so the upload can be
+			// retried with the digest of those bytes.
+			for _, obj := range stageTempObjects {
+				obj.Delete(bg)
+			}
+			return
+		}
+		go func() {
+			for i := 1; i <= partCount; i++ {
+				a.Bucket.Object(fmt.Sprintf("_uploads/%s/%d", reference, i)).Delete(bg)
+			}
+			for _, obj := range stageTempObjects {
+				obj.Delete(bg)
+			}
+		}()
+	}()
+
 	srcs := make([]*storage.ObjectHandle, partCount)
-	for i := range srcs {
+	for i := range partCount {
 		srcs[i] = a.Bucket.Object(fmt.Sprintf("_uploads/%s/%d", reference, i+1))
 	}
 
 	const maxCompose = 32
-	var stageTempObjects []*storage.ObjectHandle
 	stage := 0
 
 	for len(srcs) > maxCompose {
@@ -751,7 +930,7 @@ func (a *App) composeParts(ctx context.Context, reference string, partCount int,
 			stageDst := a.Bucket.Object(fmt.Sprintf("_uploads/%s/stage-%d-%d", reference, stage, len(next)))
 			stageTempObjects = append(stageTempObjects, stageDst)
 			if _, err := stageDst.ComposerFrom(batch...).Run(ctx); err != nil {
-				return err
+				return 0, err
 			}
 			next = append(next, stageDst)
 		}
@@ -759,27 +938,25 @@ func (a *App) composeParts(ctx context.Context, reference string, partCount int,
 		stage++
 	}
 
-	if len(srcs) == 1 {
-		_, err := finalDst.CopierFrom(srcs[0]).Run(ctx)
-		if err != nil {
-			return err
-		}
-	} else {
-		if _, err := finalDst.ComposerFrom(srcs...).Run(ctx); err != nil {
-			return err
-		}
+	if err := copyCompose(ctx, tmp, srcs); err != nil {
+		return 0, err
 	}
 
-	go func() {
-		for i := 1; i <= partCount; i++ {
-			a.Bucket.Object(fmt.Sprintf("_uploads/%s/%d", reference, i)).Delete(context.Background())
-		}
-		for _, obj := range stageTempObjects {
-			obj.Delete(context.Background())
-		}
-	}()
+	sum, n, err := hashObject(ctx, tmp)
+	if err != nil {
+		return 0, err
+	}
+	if sum != digest {
+		return 0, errDigestMismatch
+	}
 
-	return nil
+	copier := final.CopierFrom(tmp)
+	copier.Metadata = meta
+	if _, err := copier.Run(ctx); err != nil {
+		return 0, err
+	}
+	published = true
+	return n, nil
 }
 
 type manifestContent struct {
@@ -1070,6 +1247,14 @@ type registryErrorItem struct {
 
 type registryErrorBody struct {
 	Errors []registryErrorItem `json:"errors"`
+}
+
+func registryUploadError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errDigestMismatch) {
+		registryError(w, http.StatusBadRequest, "DIGEST_INVALID", "provided digest did not match uploaded content")
+		return
+	}
+	registryError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 }
 
 func registryError(w http.ResponseWriter, status int, code, message string) {
