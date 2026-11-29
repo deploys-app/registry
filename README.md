@@ -18,7 +18,7 @@ All configuration is via environment variables.
 | `BUCKET_NAME` | yes | — | GCS bucket name |
 | `PORT` | no | `8080` | HTTP listen port |
 | `LOG_LEVEL` | no | `INFO` | Log level (`DEBUG`, `INFO`, `WARN`, `ERROR`) |
-| `INTERNAL_SECRET` | no | — | Bearer token for `/internal/*` endpoints |
+| `INTERNAL_SECRET` | no | — | Bearer token for `/internal/*`. When empty, those routes are not registered |
 
 The service authenticates with Google Cloud using [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials).
 
@@ -254,11 +254,13 @@ Requires `registry.push` permission.
 
 ## Internal API
 
+`/internal/*` is registered only when `INTERNAL_SECRET` is set. Callers send `Authorization: Bearer <INTERNAL_SECRET>`. An empty secret leaves the routes unregistered.
+
 ### `POST /internal/indexManifests`
 
 Reads every unindexed manifest (size still null) and any sized image index missing `manifest_children` rows, fetches content from GCS, and records blob refs (image manifests) or child-manifest digests (image indexes). Runs as part of `POST /internal/runAll`.
 
-Protected by `Authorization: Bearer <INTERNAL_SECRET>`. If `INTERNAL_SECRET` is not set the check is skipped (local dev only).
+Protected by `Authorization: Bearer <INTERNAL_SECRET>`.
 
 Returns `204 No Content` on success.
 
