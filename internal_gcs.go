@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -17,26 +18,70 @@ import (
 // DB rows and calls these internal endpoints to remove the corresponding GCS
 // objects, so the bucket credentials stay in the registry service.
 
-// deleteRepositoryObjects removes every GCS object under the repository prefix
-// "{fullName}/" (fullName is the full "{namespace}/{repo}" name).
+// deleteRepositoryObjects removes this repository's own blob and manifest
+// objects. fullName is the full "{namespace}/{repo}" name and may contain
+// slashes. A nested repository such as "proj/app/worker" stores its objects
+// under that longer name, so listing the whole "{fullName}/" tree deletes
+// them too. List only "{fullName}/blobs/" and "{fullName}/manifests/", one
+// path segment deep.
 func (a *App) deleteRepositoryObjects(ctx context.Context, fullName string) error {
-	it := a.Bucket.Objects(ctx, &storage.Query{
-		Prefix:     fullName + "/",
-		Projection: storage.ProjectionNoACL,
-	})
-	for {
-		attrs, err := it.Next()
-		if err == iterator.Done {
-			break
-		}
+	return deleteRepositoryObjects(ctx, bucketObjects{a.Bucket}, fullName)
+}
+
+// repoObjects lists and deletes GCS objects. list yields each listed name,
+// including the empty name of a delimiter directory entry.
+type repoObjects interface {
+	list(ctx context.Context, q *storage.Query, yield func(name string) error) error
+	delete(ctx context.Context, name string) error
+}
+
+func deleteRepositoryObjects(ctx context.Context, objs repoObjects, fullName string) error {
+	for _, kind := range []string{"blobs", "manifests"} {
+		err := objs.list(ctx, &storage.Query{
+			Prefix:     fullName + "/" + kind + "/",
+			Delimiter:  "/",
+			Projection: storage.ProjectionNoACL,
+		}, func(name string) error {
+			// Delimited listings also yield a directory entry whose name is
+			// empty. Deleting that name returns an error and would stop the
+			// loop before the remaining objects are removed.
+			if name == "" {
+				return nil
+			}
+			if err := objs.delete(ctx, name); err != nil && !isNotFound(err) {
+				return err
+			}
+			return nil
+		})
 		if err != nil {
-			return err
-		}
-		if err := a.Bucket.Object(attrs.Name).Delete(ctx); err != nil && !isNotFound(err) {
 			return err
 		}
 	}
 	return nil
+}
+
+type bucketObjects struct {
+	bucket *storage.BucketHandle
+}
+
+func (b bucketObjects) list(ctx context.Context, q *storage.Query, yield func(name string) error) error {
+	it := b.bucket.Objects(ctx, q)
+	for {
+		attrs, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := yield(attrs.Name); err != nil {
+			return err
+		}
+	}
+}
+
+func (b bucketObjects) delete(ctx context.Context, name string) error {
+	return b.bucket.Object(name).Delete(ctx)
 }
 
 // deleteManifestObjects removes the digest-addressed manifest object plus each
