@@ -1,9 +1,13 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -16,6 +20,7 @@ import (
 	"testing"
 
 	"cloud.google.com/go/storage"
+	"github.com/acoshift/pgsql/pgctx"
 )
 
 func TestParseSHA256Digest(t *testing.T) {
@@ -152,6 +157,7 @@ func TestMonolithicUploadRejectsMismatchedBody(t *testing.T) {
 	hits, app := fakeRegistryBucket(t)
 	const want = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	req := httptest.NewRequest(http.MethodPost, "/v2/proj/app/blobs/uploads/?digest="+want, strings.NewReader("abc"))
+	log := withBlobInsertDB(req, t, nil)
 	rec := httptest.NewRecorder()
 	app.startUpload(rec, req, "proj/app")
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "DIGEST_INVALID") {
@@ -162,6 +168,9 @@ func TestMonolithicUploadRejectsMismatchedBody(t *testing.T) {
 			t.Fatalf("mismatched upload published a blob: %s\nhits:\n%s", hit, strings.Join(hits(), "\n"))
 		}
 	}
+	if n := log.len(); n != 0 {
+		t.Fatalf("blob inserts = %d, want 0 for a rejected body", n)
+	}
 }
 
 func TestMonolithicUploadPublishesMatchingBody(t *testing.T) {
@@ -169,6 +178,7 @@ func TestMonolithicUploadPublishesMatchingBody(t *testing.T) {
 	const body = "abc"
 	const digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 	req := httptest.NewRequest(http.MethodPost, "/v2/proj/app/blobs/uploads/?digest="+digest, strings.NewReader(body))
+	log := withBlobInsertDB(req, t, nil)
 	rec := httptest.NewRecorder()
 	app.startUpload(rec, req, "proj/app")
 	if rec.Code != http.StatusCreated {
@@ -185,6 +195,48 @@ func TestMonolithicUploadPublishesMatchingBody(t *testing.T) {
 	}
 	if !published {
 		t.Fatalf("matching upload did not publish the digest key\nhits:\n%s", strings.Join(hits(), "\n"))
+	}
+	log.requireInsert(t, "proj/app", digest, int64(len(body)))
+}
+
+func TestMonolithicUploadInsertFailureDoesNotReturnCreated(t *testing.T) {
+	hits, app := fakeRegistryBucket(t)
+	const body = "abc"
+	const digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+	req := httptest.NewRequest(http.MethodPost, "/v2/proj/app/blobs/uploads/?digest="+digest, strings.NewReader(body))
+	withBlobInsertDB(req, t, errors.New("db down"))
+	rec := httptest.NewRecorder()
+	app.startUpload(rec, req, "proj/app")
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "INTERNAL") || !strings.Contains(rec.Body.String(), "db down") {
+		t.Fatalf("status = %d, body = %s\nhits:\n%s", rec.Code, rec.Body.String(), strings.Join(hits(), "\n"))
+	}
+	if rec.Header().Get("Docker-Content-Digest") != "" {
+		t.Fatalf("digest header set on failed insert: %s", rec.Header().Get("Docker-Content-Digest"))
+	}
+}
+
+func TestMonolithicUploadEmptyExistingBlobSkipsInsert(t *testing.T) {
+	_, app := fakeRegistryBucket(t)
+	const body = "abc"
+	const digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+	ctx := t.Context()
+	wc := app.Bucket.Object("proj/app/blobs/" + digest).NewWriter(ctx)
+	if _, err := io.WriteString(wc, body); err != nil {
+		t.Fatal(err)
+	}
+	if err := wc.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v2/proj/app/blobs/uploads/?digest="+digest, strings.NewReader(""))
+	log := withBlobInsertDB(req, t, nil)
+	rec := httptest.NewRecorder()
+	app.startUpload(rec, req, "proj/app")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if n := log.len(); n != 0 {
+		t.Fatalf("blob inserts = %d, want 0 when the stored blob is acknowledged with an empty body", n)
 	}
 }
 
@@ -430,6 +482,98 @@ func splitRewrite(path string) (src, dst string, ok bool) {
 		return "", "", false
 	}
 	return objectName(path[:i]), dst, true
+}
+
+const blobInsertDriverName = "blobinsert"
+
+func init() {
+	sql.Register(blobInsertDriverName, blobInsertDriver{})
+}
+
+type blobInsertLog struct {
+	mu      sync.Mutex
+	queries []string
+	args    [][]any
+	fail    error
+}
+
+func (l *blobInsertLog) len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.args)
+}
+
+func (l *blobInsertLog) requireInsert(t *testing.T, repo, digest string, size int64) {
+	t.Helper()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.args) != 1 {
+		t.Fatalf("blob inserts = %d, want 1; queries = %v", len(l.args), l.queries)
+	}
+	q := l.queries[0]
+	if !strings.Contains(q, "insert into blobs") || !strings.Contains(q, "on conflict do nothing") {
+		t.Fatalf("query = %s", q)
+	}
+	got := l.args[0]
+	if len(got) != 3 || got[0] != repo || got[1] != digest || got[2] != size {
+		t.Fatalf("args = %#v, want (%s, %s, %d)", got, repo, digest, size)
+	}
+}
+
+var blobInsertLogs sync.Map
+
+func withBlobInsertDB(req *http.Request, t *testing.T, fail error) *blobInsertLog {
+	t.Helper()
+	log := &blobInsertLog{fail: fail}
+	blobInsertLogs.Store(t.Name(), log)
+	t.Cleanup(func() { blobInsertLogs.Delete(t.Name()) })
+	db, err := sql.Open(blobInsertDriverName, t.Name())
+	if err != nil {
+		t.Fatalf("open blob insert db: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	*req = *req.WithContext(pgctx.NewContext(req.Context(), db))
+	return log
+}
+
+type blobInsertDriver struct{}
+
+func (blobInsertDriver) Open(name string) (driver.Conn, error) {
+	return &blobInsertConn{name: name}, nil
+}
+
+type blobInsertConn struct {
+	name string
+}
+
+func (c *blobInsertConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("blob insert driver does not prepare")
+}
+
+func (c *blobInsertConn) Close() error { return nil }
+
+func (c *blobInsertConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("blob insert driver does not begin")
+}
+
+func (c *blobInsertConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	v, ok := blobInsertLogs.Load(c.name)
+	if !ok {
+		return nil, fmt.Errorf("no blob insert log for %s", c.name)
+	}
+	log := v.(*blobInsertLog)
+	if log.fail != nil {
+		return nil, log.fail
+	}
+	vals := make([]any, len(args))
+	for i, arg := range args {
+		vals[i] = arg.Value
+	}
+	log.mu.Lock()
+	log.queries = append(log.queries, query)
+	log.args = append(log.args, vals)
+	log.mu.Unlock()
+	return driver.RowsAffected(1), nil
 }
 
 func TestComposeAndWriteRejectBeforeStorage(t *testing.T) {
