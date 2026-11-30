@@ -377,6 +377,12 @@ func (a *App) startUpload(w http.ResponseWriter, r *http.Request, name string) {
 			registryUploadError(w, err)
 			return
 		}
+		// Storage accounting and blob GC only see rows in blobs. The size is the
+		// hashed byte count, same as chunked finalize.
+		if err := a.insertBlob(ctx, name, digest, n); err != nil {
+			registryError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
+			return
+		}
 		if !existed && projectID != "" {
 			uploadCount.WithLabelValues(projectID).Inc()
 			uploadBytes.WithLabelValues(projectID).Add(float64(n))
