@@ -199,24 +199,30 @@ func (a *App) cdnHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		slog.Error("cdn blob", "name", name, "digest", digest, "error", err)
+		writePublicServerError(w)
 		return
 	}
 
-	w.Header().Set("Docker-Content-Digest", digest)
-	w.Header().Set("Content-Length", strconv.FormatInt(attrs.Size, 10))
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	if r.Method == http.MethodHead {
+		w.Header().Set("Docker-Content-Digest", digest)
+		w.Header().Set("Content-Length", strconv.FormatInt(attrs.Size, 10))
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 
 	rc, err := obj.NewReader(ctx)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		slog.Error("cdn blob", "name", name, "digest", digest, "error", err)
+		writePublicServerError(w)
 		return
 	}
 	defer rc.Close()
+
+	w.Header().Set("Docker-Content-Digest", digest)
+	w.Header().Set("Content-Length", strconv.FormatInt(attrs.Size, 10))
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	io.Copy(w, rc)
 }
 
@@ -1263,9 +1269,23 @@ func registryUploadError(w http.ResponseWriter, err error) {
 	registryError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 }
 
+const publicServerError = "internal error"
+
+func writePublicServerError(w http.ResponseWriter) {
+	http.Error(w, publicServerError, http.StatusInternalServerError)
+}
+
+func writeBadRequest(w http.ResponseWriter, err error) {
+	slog.Debug("bad request", "error", err)
+	http.Error(w, "bad request", http.StatusBadRequest)
+}
+
 func registryError(w http.ResponseWriter, status int, code, message string) {
 	if status >= 500 {
+		// Callers pass err.Error() so the log keeps the cause. The body stays
+		// a fixed string; OCI clients branch on the error code.
 		slog.Error("registry error", "status", status, "code", code, "message", message)
+		message = publicServerError
 	} else {
 		slog.Debug("registry error", "status", status, "code", code, "message", message)
 	}

@@ -120,7 +120,7 @@ func mountInternalAPI(mux *http.ServeMux, app *App, secret string) {
 		}
 		if err := app.rebuildManifestBlobsIndex(r.Context()); err != nil {
 			slog.Error("rebuildManifestBlobsIndex", "error", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writePublicServerError(w)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -131,7 +131,7 @@ func mountInternalAPI(mux *http.ServeMux, app *App, secret string) {
 		}
 		if err := app.runBlobGC(r.Context()); err != nil {
 			slog.Error("runBlobGC", "error", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writePublicServerError(w)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -142,7 +142,7 @@ func mountInternalAPI(mux *http.ServeMux, app *App, secret string) {
 		}
 		if err := app.calculateProjectStorage(r.Context()); err != nil {
 			slog.Error("calculateProjectStorage", "error", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writePublicServerError(w)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -162,7 +162,7 @@ func mountInternalAPI(mux *http.ServeMux, app *App, secret string) {
 		} {
 			if err := job.fn(ctx); err != nil {
 				slog.Error(job.name, "error", err)
-				http.Error(w, job.name+": "+err.Error(), http.StatusInternalServerError)
+				writePublicServerError(w)
 				return
 			}
 		}

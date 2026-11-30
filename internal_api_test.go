@@ -79,5 +79,8 @@ func TestMountInternalAPIAcceptsBearer(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("%s: status = %d, want 400", path, rec.Code)
 		}
+		if strings.Contains(rec.Body.String(), "invalid character") {
+			t.Errorf("%s: body leaked the parse error: %s", path, rec.Body.String())
+		}
 	}
 }

@@ -207,7 +207,7 @@ func TestMonolithicUploadInsertFailureDoesNotReturnCreated(t *testing.T) {
 	withBlobInsertDB(req, t, errors.New("db down"))
 	rec := httptest.NewRecorder()
 	app.startUpload(rec, req, "proj/app")
-	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "INTERNAL") || !strings.Contains(rec.Body.String(), "db down") {
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "INTERNAL") || !strings.Contains(rec.Body.String(), "internal error") || strings.Contains(rec.Body.String(), "db down") {
 		t.Fatalf("status = %d, body = %s\nhits:\n%s", rec.Code, rec.Body.String(), strings.Join(hits(), "\n"))
 	}
 	if rec.Header().Get("Docker-Content-Digest") != "" {
