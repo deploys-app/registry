@@ -128,13 +128,13 @@ func (a *App) mountInternalGCS(mux *http.ServeMux, internalAuth func(http.Respon
 			Repository string `json:"repository"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			writeBadRequest(w, err)
 			return
 		}
 		// Detach so a large prefix delete completes even if the caller drops.
 		if err := a.deleteRepositoryObjects(context.WithoutCancel(r.Context()), req.Repository); err != nil {
 			slog.Error("deleteRepositoryObjects", "error", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writePublicServerError(w)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -150,12 +150,12 @@ func (a *App) mountInternalGCS(mux *http.ServeMux, internalAuth func(http.Respon
 			Tags       []string `json:"tags"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			writeBadRequest(w, err)
 			return
 		}
 		if err := a.deleteManifestObjects(r.Context(), req.Repository, req.Digest, req.Tags); err != nil {
 			slog.Error("deleteManifestObjects", "error", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writePublicServerError(w)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -170,12 +170,12 @@ func (a *App) mountInternalGCS(mux *http.ServeMux, internalAuth func(http.Respon
 			Tag        string `json:"tag"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			writeBadRequest(w, err)
 			return
 		}
 		if err := a.deleteTagObject(r.Context(), req.Repository, req.Tag); err != nil {
 			slog.Error("deleteTagObject", "error", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writePublicServerError(w)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
